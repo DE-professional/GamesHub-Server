@@ -4,18 +4,24 @@ import { config } from "../config.js";
 import { prisma } from "../db.js";
 import { describeError, uniqueViolationIndex } from "../errors.js";
 import { fromUtcDateString, toUtcDateString } from "../scores/dates.js";
+import { descriptionIsDrawable, nameIsDrawable } from "./drawable.js";
 import { fetchAppDetails, fetchAppIds, SteamUnavailableError, type SteamAppDetails } from "./steam.js";
 
-// Price Is Nice: the server picks one Steam game per puzzle date, stores it, and serves the
-// stored pick to everyone. See docs/price-is-nice-puzzle.md.
+// Price Is Nice: the server picks three Steam games per puzzle date, stores them, and serves the
+// stored picks to everyone, in round order. See docs/price-is-nice-puzzle.md.
 
 export const PRICE_IS_NICE_SLUG = "price-is-nice";
 
-const PUZZLE_INDEX = "price_is_nice_puzzles_puzzle_date_key";
+export const ROUNDS_PER_DAY = 3;
 
-const MAX_CANDIDATES = 60;        // random games tried per pick; Steam allows ~200 store requests / 5 min
-const MAX_SCREENSHOTS = 12;       // stored per game; the client downloads fewer
-const MAX_NAME_LENGTH = 255;      // VarChar(255), counted in code points
+const DATE_ROUND_INDEX = "price_is_nice_puzzles_puzzle_date_round_key";
+const DATE_APP_INDEX = "price_is_nice_puzzles_puzzle_date_steam_app_id_key";
+
+const MAX_CANDIDATES_PER_GAME = 60; // random games tried per game needed; Steam allows ~200 store requests / 5 min
+const CANDIDATE_CONCURRENCY = 4;    // appdetails requests in flight at once during a pick
+const MAX_STORE_ATTEMPTS = 3;       // re-reads after losing an insert race to another process
+const MAX_SCREENSHOTS = 12;         // stored per game; the client downloads fewer
+const MAX_NAME_LENGTH = 255;        // VarChar(255), counted in code points
 const MAX_PRICE_FORMATTED_LENGTH = 32;
 const APP_LIST_TTL_MS = 24 * 60 * 60 * 1000;
 const FAILURE_COOLDOWN_MS = 60_000; // after a failed pick, answer 503 at once instead of asking Steam again
@@ -26,8 +32,8 @@ const BLOCKED_DESCRIPTOR_IDS = new Set([1, 3, 4, 5]);
 const BLOCKED_GENRES = new Set(["nudity", "sexual content", "erotic", "anime", "romance"]);
 const MIN_BLOCKED_AGE = 17;
 
-// No puzzle can be served for this date right now (no API key, Steam unavailable, no suitable
-// game, or a recent failure). The route answers 503 puzzle_unavailable.
+// No puzzle can be served for this date right now (no API key, Steam unavailable, not enough
+// suitable games, or a recent failure). The route answers 503 puzzle_unavailable.
 export class PuzzleUnavailableError extends Error {
     constructor(message: string) {
         super(message);
@@ -37,6 +43,7 @@ export class PuzzleUnavailableError extends Error {
 
 const PUZZLE_SELECT = {
     puzzleDate: true,
+    round: true,
     steamAppId: true,
     name: true,
     shortDescription: true,
@@ -47,6 +54,7 @@ const PUZZLE_SELECT = {
 
 type PuzzleRow = {
     puzzleDate: Date;
+    round: number;
     steamAppId: number;
     name: string;
     shortDescription: string;
@@ -55,19 +63,33 @@ type PuzzleRow = {
     screenshots: unknown;
 };
 
-const inFlight = new Map<string, Promise<PuzzleRow>>(); // one pick per date at a time
+type PickedGame = {
+    steamAppId: number;
+    name: string;
+    shortDescription: string;
+    priceCents: number;
+    priceFormatted: string;
+    screenshots: string[];
+};
+
+type RoundPick = { round: number; game: PickedGame };
+
+const inFlight = new Map<string, Promise<PuzzleRow[]>>(); // one pick per date at a time
 const failedAt = new Map<string, number>();
-const stored = new Set<string>();                        // dates known to have a row
+const complete = new Set<string>();                         // dates known to have every round
 let appListCache: { ids: number[]; fetchedAt: number } | undefined;
 
-// The puzzle for an open "YYYY-MM-DD" date, picking and storing it on first request.
-// Concurrent first requests share one pick.
-export async function getPriceIsNicePuzzle(puzzleDate: string): Promise<PuzzleRow> {
-    const existing = await findPuzzle(puzzleDate);
-    if (existing !== null) return existing;
+// The ROUNDS_PER_DAY puzzles for an open "YYYY-MM-DD" date, in play order, picking and storing
+// the missing rounds on first request. Rounds already stored (e.g. a date from before three games
+// a day, which has only round 0) are kept. Concurrent first requests share one pick.
+export async function getPriceIsNicePuzzles(puzzleDate: string): Promise<PuzzleRow[]> {
+    const existing = await findPuzzles(puzzleDate);
+    if (existing.length >= ROUNDS_PER_DAY) return existing;
 
-    const apiKey = config.STEAM_API_KEY;
-    if (apiKey === undefined) throw new PuzzleUnavailableError("STEAM_API_KEY is not set");
+    // Missing key: answered at once, without logging, as before. Fixed app ids need no key.
+    if (config.STEAM_API_KEY === undefined && needsRandomPick(existing)) {
+        throw new PuzzleUnavailableError("STEAM_API_KEY is not set");
+    }
 
     const failed = failedAt.get(puzzleDate);
     if (failed !== undefined && Date.now() - failed < FAILURE_COOLDOWN_MS) {
@@ -76,17 +98,17 @@ export async function getPriceIsNicePuzzle(puzzleDate: string): Promise<PuzzleRo
 
     let pending = inFlight.get(puzzleDate);
     if (pending === undefined) {
-        pending = createPuzzle(puzzleDate, apiKey)
+        pending = completePuzzles(puzzleDate)
             .then(
-                (row) => {
+                (rows) => {
                     failedAt.delete(puzzleDate);
-                    return row;
+                    return rows;
                 },
                 (err: unknown) => {
                     failedAt.set(puzzleDate, Date.now());
                     if (err instanceof SteamUnavailableError || err instanceof PuzzleUnavailableError) {
                         // Logged once here, not on every request that gets the 503.
-                        console.warn(`Price Is Nice puzzle for ${puzzleDate} could not be picked: ${err.message}`);
+                        console.warn(`Price Is Nice puzzles for ${puzzleDate} could not be picked: ${err.message}`);
                         throw new PuzzleUnavailableError(err.message);
                     }
                     throw err;
@@ -98,11 +120,11 @@ export async function getPriceIsNicePuzzle(puzzleDate: string): Promise<PuzzleRo
     return pending;
 }
 
-// Picks a date's puzzle in the background (e.g. tomorrow's), so its first player doesn't wait
-// for Steam. Does nothing once the date has a row.
-export function prefetchPriceIsNicePuzzle(puzzleDate: string): void {
-    if (stored.has(puzzleDate) || inFlight.has(puzzleDate)) return;
-    getPriceIsNicePuzzle(puzzleDate).catch((err: unknown) => {
+// Picks a date's puzzles in the background (e.g. tomorrow's), so its first player doesn't wait
+// for Steam. Does nothing once the date has every round.
+export function prefetchPriceIsNicePuzzles(puzzleDate: string): void {
+    if (complete.has(puzzleDate) || inFlight.has(puzzleDate)) return;
+    getPriceIsNicePuzzles(puzzleDate).catch((err: unknown) => {
         // PuzzleUnavailableError was already logged (or is just a missing key / cooldown).
         if (!(err instanceof PuzzleUnavailableError)) {
             console.error(`Price Is Nice prefetch for ${puzzleDate} failed: ${describeError(err)}`);
@@ -110,7 +132,7 @@ export function prefetchPriceIsNicePuzzle(puzzleDate: string): void {
     });
 }
 
-// Response object for a stored puzzle. Built field by field, like the other response builders.
+// Response object for one stored puzzle. Built field by field, like the other response builders.
 export function puzzleResponse(row: PuzzleRow) {
     const screenshots = z.array(z.string()).safeParse(row.screenshots);
     return {
@@ -123,64 +145,177 @@ export function puzzleResponse(row: PuzzleRow) {
     };
 }
 
-async function findPuzzle(puzzleDate: string): Promise<PuzzleRow | null> {
-    const row = await prisma.priceIsNicePuzzle
-        .findUnique({ where: { puzzleDate: fromUtcDateString(puzzleDate) }, select: PUZZLE_SELECT })
+// A date's stored rounds, in round order.
+async function findPuzzles(puzzleDate: string): Promise<PuzzleRow[]> {
+    const rows = await prisma.priceIsNicePuzzle
+        .findMany({
+            where: { puzzleDate: fromUtcDateString(puzzleDate) },
+            orderBy: { round: "asc" },
+            select: PUZZLE_SELECT,
+        })
         .catch((err: unknown) => {
             throw new Error(`Puzzle lookup failed: ${describeError(err)}`);
         });
-    if (row !== null) stored.add(puzzleDate);
-    return row;
+    if (rows.length >= ROUNDS_PER_DAY) complete.add(puzzleDate);
+    return rows.slice(0, ROUNDS_PER_DAY);
 }
 
-// Insert first, as for scores: if another server process stored this date in the meantime,
-// the unique index rejects ours and we serve theirs.
-async function createPuzzle(puzzleDate: string, apiKey: string): Promise<PuzzleRow> {
-    const picked = await pickGame(apiKey);
-    const row = await prisma.priceIsNicePuzzle
-        .create({ data: { puzzleDate: fromUtcDateString(puzzleDate), ...picked }, select: PUZZLE_SELECT })
-        .catch(async (err: unknown) => {
-            if (uniqueViolationIndex(err) === PUZZLE_INDEX) {
-                const existing = await findPuzzle(puzzleDate);
-                if (existing !== null) return existing;
-            }
-            throw new Error(`Puzzle insert failed: ${describeError(err)}`);
-        });
-    stored.add(puzzleDate);
-    return row;
+function missingRounds(rows: PuzzleRow[]): number[] {
+    const present = new Set(rows.map((row) => row.round));
+    return Array.from({ length: ROUNDS_PER_DAY }, (_, round) => round).filter((round) => !present.has(round));
 }
 
-async function pickGame(apiKey: string) {
+// PRICE_IS_NICE_FIXED_APP_IDS (demos): round N uses the Nth id, unless the date already has that
+// game in another round. Rounds without a usable fixed id are picked at random.
+function fixedAppIdFor(round: number, used: ReadonlySet<number>): number | undefined {
+    const appId = config.PRICE_IS_NICE_FIXED_APP_IDS[round];
+    return appId !== undefined && !used.has(appId) ? appId : undefined;
+}
+
+function needsRandomPick(rows: PuzzleRow[]): boolean {
+    const used = new Set(rows.map((row) => row.steamAppId));
+    return missingRounds(rows).some((round) => fixedAppIdFor(round, used) === undefined);
+}
+
+// Picks and stores the missing rounds. Insert first, as for scores: if another server process
+// stored some of this date's rounds in the meantime, a unique index rejects our batch, and we
+// re-read and pick only what is still missing.
+async function completePuzzles(puzzleDate: string): Promise<PuzzleRow[]> {
+    for (let attempt = 1; ; attempt++) {
+        const rows = await findPuzzles(puzzleDate);
+        const missing = missingRounds(rows);
+        if (missing.length === 0) return rows;
+
+        const picks = await pickRounds(missing, new Set(rows.map((row) => row.steamAppId)));
+        // Store what was found even if it's not everything: the next attempt only needs the rest.
+        const stored = picks.length === 0 || (await storeRounds(puzzleDate, picks));
+        if (!stored && attempt >= MAX_STORE_ATTEMPTS) {
+            throw new Error(`Puzzle insert kept conflicting after ${MAX_STORE_ATTEMPTS} attempts`);
+        }
+        // All or nothing per request: never serve a partial day.
+        if (stored && picks.length < missing.length) {
+            throw new PuzzleUnavailableError(`found ${picks.length} of the ${missing.length} games needed`);
+        }
+    }
+}
+
+// Inserts the picks in one transaction. false if another process won a race for one of these
+// rounds or games (nothing of ours is stored then).
+async function storeRounds(puzzleDate: string, picks: RoundPick[]): Promise<boolean> {
+    const date = fromUtcDateString(puzzleDate);
+    try {
+        await prisma.$transaction(
+            picks.map(({ round, game }) => prisma.priceIsNicePuzzle.create({ data: { puzzleDate: date, round, ...game } })),
+        );
+        return true;
+    } catch (err: unknown) {
+        const index = uniqueViolationIndex(err);
+        if (index === DATE_ROUND_INDEX || index === DATE_APP_INDEX) return false;
+        throw new Error(`Puzzle insert failed: ${describeError(err)}`);
+    }
+}
+
+// A game for each missing round, or for as many as could be found. Never repeats a game in
+// `used` (the date's stored games) or within the picks.
+async function pickRounds(missing: number[], used: Set<number>): Promise<RoundPick[]> {
+    const picks: RoundPick[] = [];
+    const randomRounds: number[] = [];
+    for (const round of missing) {
+        const fixed = fixedAppIdFor(round, used);
+        if (fixed === undefined) {
+            randomRounds.push(round);
+            continue;
+        }
+        picks.push({ round, game: await pickFixedGame(fixed) });
+        used.add(fixed);
+    }
+
+    if (randomRounds.length > 0) {
+        const apiKey = config.STEAM_API_KEY;
+        if (apiKey === undefined) throw new PuzzleUnavailableError("STEAM_API_KEY is not set");
+        const games = await pickRandomGames(apiKey, randomRounds.length, used);
+        games.forEach((game, i) => picks.push({ round: randomRounds[i], game }));
+    }
+    return picks.sort((a, b) => a.round - b.round);
+}
+
+// Up to `count` different random games, trying at most MAX_CANDIDATES_PER_GAME candidates per
+// game needed, CANDIDATE_CONCURRENCY at a time.
+async function pickRandomGames(apiKey: string, count: number, used: ReadonlySet<number>): Promise<PickedGame[]> {
     const ids = await appIds(apiKey);
     if (ids.length === 0) throw new PuzzleUnavailableError("Steam app list is empty");
 
-    for (let i = 0; i < MAX_CANDIDATES; i++) {
-        const appId = ids[randomInt(ids.length)];
-        const details = await fetchAppDetails(appId);
-        if (details === null || isNsfw(details)) continue;
+    const found: PickedGame[] = [];
+    const tried = new Set(used);
+    let budget = MAX_CANDIDATES_PER_GAME * count;
+    let failure: unknown;
 
-        // US prices only (the request asks for cc=us). Free and unpriced games have no price_overview.
-        const price = details.price_overview;
-        if (price === undefined || price.currency !== "USD" || price.final <= 0) continue;
-        if (!price.final_formatted.startsWith("$") || price.final_formatted.length > MAX_PRICE_FORMATTED_LENGTH) continue;
+    const worker = async () => {
+        while (found.length < count && budget > 0 && failure === undefined) {
+            budget--;
+            const appId = ids[randomInt(ids.length)];
+            if (tried.has(appId)) continue;
+            tried.add(appId);
+            try {
+                const details = await fetchAppDetails(appId);
+                if (found.length >= count || details === null || isNsfw(details)) continue;
+                const picked = toPickedGame(appId, details);
+                if (picked !== null) found.push(picked);
+            } catch (err: unknown) {
+                failure ??= err; // stops the other workers too
+            }
+        }
+    };
+    await Promise.all(Array.from({ length: CANDIDATE_CONCURRENCY }, worker));
 
-        // The player guesses from the screenshots, so a game without any is no puzzle.
-        const screenshots = (details.screenshots ?? []).slice(0, MAX_SCREENSHOTS).map((s) => s.path_full);
-        if (screenshots.length === 0) continue;
-
-        const name = details.name.trim();
-        if (name === "" || [...name].length > MAX_NAME_LENGTH) continue;
-
-        return {
-            steamAppId: appId,
-            name,
-            shortDescription: decodeHtmlEntities(details.short_description).trim(),
-            priceCents: price.final,
-            priceFormatted: price.final_formatted,
-            screenshots,
-        };
+    if (found.length < count) {
+        if (failure !== undefined) throw failure;
+        if (found.length === 0) {
+            throw new PuzzleUnavailableError(`no suitable game in ${MAX_CANDIDATES_PER_GAME * count} candidates`);
+        }
     }
-    throw new PuzzleUnavailableError(`no suitable game in ${MAX_CANDIDATES} candidates`);
+    return found;
+}
+
+// A fixed app id (demos): the NSFW filter is skipped, since someone chose the game on purpose,
+// but it still needs a USD price, screenshots and a name to be playable.
+async function pickFixedGame(appId: number): Promise<PickedGame> {
+    const details = await fetchAppDetails(appId);
+    if (details === null) throw new PuzzleUnavailableError(`fixed app ${appId} has no usable Steam listing`);
+    const picked = toPickedGame(appId, details);
+    if (picked === null) {
+        throw new PuzzleUnavailableError(`fixed app ${appId} has no USD price, screenshots, or drawable name and description`);
+    }
+    return picked;
+}
+
+// The stored fields for a game, or null when it can't be a puzzle.
+function toPickedGame(appId: number, details: SteamAppDetails): PickedGame | null {
+    // US prices only (the request asks for cc=us). Free and unpriced games have no price_overview.
+    const price = details.price_overview;
+    if (price === undefined || price.currency !== "USD" || price.final <= 0) return null;
+    if (!price.final_formatted.startsWith("$") || price.final_formatted.length > MAX_PRICE_FORMATTED_LENGTH) return null;
+
+    // The player guesses from the screenshots, so a game without any is no puzzle.
+    const screenshots = (details.screenshots ?? []).slice(0, MAX_SCREENSHOTS).map((s) => s.path_full);
+    if (screenshots.length === 0) return null;
+
+    const name = details.name.trim();
+    if (name === "" || [...name].length > MAX_NAME_LENGTH) return null;
+
+    // The client's fonts only draw Latin, Greek and Cyrillic (decision 63); checked on the strings
+    // that get stored.
+    const shortDescription = decodeHtmlEntities(details.short_description).trim();
+    if (!nameIsDrawable(name) || !descriptionIsDrawable(shortDescription)) return null;
+
+    return {
+        steamAppId: appId,
+        name,
+        shortDescription,
+        priceCents: price.final,
+        priceFormatted: price.final_formatted,
+        screenshots,
+    };
 }
 
 async function appIds(apiKey: string): Promise<number[]> {

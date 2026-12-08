@@ -58,6 +58,34 @@ board() {
 # GET /games/:slug/puzzle (no token needed); arguments: slug, puzzle date.
 puzzle() { curl -s -w ' → %{http_code} (%{time_total}s)\n' "$GAMESHUB_URL/games/$1/puzzle?puzzleDate=$2"; }
 
+# Fill every game's leaderboards with fake players (lbbulk<N>@example.com, no usable password): a
+# random score from 0 to 4999 in every game, for today and each earlier day. The oldest quarter of
+# the days uses formula version 2, so those scores must not show on any board. Replaces the fake
+# players from an earlier run; real and test accounts are untouched.
+# Arguments, optional: number of players (1–8999, default 500), number of days (1–1000, default 60).
+loadscores() {
+    local players=${1:-500} days=${2:-60}
+    case "$players$days" in *[!0-9]*) echo "Usage: loadscores [players] [days]"; return 1 ;; esac
+    if [ "$players" -lt 1 ] || [ "$players" -gt 8999 ] || [ "$days" -lt 1 ] || [ "$days" -gt 1000 ]; then
+        echo "players must be 1–8999 and days 1–1000"; return 1
+    fi
+    dbq "SET SESSION cte_max_recursion_depth = 10000;
+DELETE FROM users WHERE email LIKE 'lbbulk%@example.com';
+INSERT INTO users (email, password_hash, display_name, discriminator, updated_at)
+WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < $players)
+SELECT CONCAT('lbbulk', i, '@example.com'), 'not-a-real-hash', CONCAT('Bulk', i), 1000 + i, UTC_TIMESTAMP(3) FROM n;
+INSERT INTO scores (user_id, game_id, puzzle_date, score, formula_version, created_at)
+WITH RECURSIVE d (k) AS (SELECT 0 UNION ALL SELECT k + 1 FROM d WHERE k < $days - 1)
+SELECT u.id, g.id, UTC_DATE() - INTERVAL d.k DAY, FLOOR(RAND() * 5000), IF(d.k >= $((days - days / 4)), 2, 1),
+       LEAST(TIMESTAMP(UTC_DATE() - INTERVAL d.k DAY) + INTERVAL FLOOR(RAND() * 86400000) * 1000 MICROSECOND, UTC_TIMESTAMP(3))
+FROM users u CROSS JOIN games g CROSS JOIN d WHERE u.email LIKE 'lbbulk%@example.com';
+ANALYZE TABLE scores;
+SELECT COUNT(DISTINCT s.user_id) AS fake_players, COUNT(*) AS fake_scores
+FROM scores s JOIN users u ON u.id = s.user_id WHERE u.email LIKE 'lbbulk%@example.com';"
+}
+# Remove the fake players from loadscores (their scores cascade).
+unloadscores() { dbq "DELETE FROM users WHERE email LIKE 'lbbulk%@example.com'; SELECT ROW_COUNT() AS fake_players_removed;"; }
+
 # SHA-256 of a token, to compare with LOWER(HEX(token_hash)) in the database.
 tokhash() { printf '%s' "$1" | shasum -a 256 | cut -d' ' -f1; }
 ```
@@ -124,20 +152,34 @@ dbq "DELETE FROM users WHERE email LIKE '%@example.com';"
 
 ## Price Is Nice puzzles
 
-Needs `STEAM_API_KEY` in `.env`. The first request for a date picks a game from Steam and stores
-it (several seconds; up to ~15 the first time after a server start, which also downloads Steam's app
-list), and picks the next day's game in the background. Later requests read the stored row.
+Needs `STEAM_API_KEY` in `.env`. The first request for a date picks three games from Steam and
+stores them, one row per round (several seconds; up to ~15 the first time after a server start,
+which also downloads Steam's app list), and picks the next day's games in the background. Later
+requests read the stored rows.
 
 ```sh
 D=$(date -u +%F)
 puzzle price-is-nice "$D"            # → 200; slow the first time, then instant
-puzzle price-is-nice "$D"            # → 200, the same game
+puzzle price-is-nice "$D"            # → 200, the same three games in the same order
 puzzle sudoku "$D"                   # → 404 puzzle_not_served
-dbq "SELECT puzzle_date, steam_app_id, name, price_formatted, JSON_LENGTH(screenshots) AS shots FROM price_is_nice_puzzles;"
+dbq "SELECT puzzle_date, round, steam_app_id, name, price_formatted, JSON_LENGTH(screenshots) AS shots FROM price_is_nice_puzzles ORDER BY puzzle_date, round;"
 
-# Make a date pick again (development only: players who already saw the old game would disagree)
+# Make a date pick again, all rounds (development only: players who already saw the old games would disagree)
 dbq "DELETE FROM price_is_nice_puzzles WHERE puzzle_date = '$D';"
 ```
+
+For a demo, set `PRICE_IS_NICE_FIXED_APP_IDS` in `.env` to up to three comma-separated app ids (e.g.
+`620,400,1145360`: Portal 2, Portal, Hades). Round 1 uses the first id, and so on; rounds without
+an id are random. With three ids no `STEAM_API_KEY` is needed. Only rounds not yet stored are
+affected, so restart the server and delete today's and tomorrow's rows (tomorrow's are picked by
+the look-ahead) first:
+
+```sh
+dbq "DELETE FROM price_is_nice_puzzles WHERE puzzle_date >= '$(date -u +%F)';"
+```
+
+The NSFW filter is skipped for fixed games; each still needs a USD price and screenshots, or the
+endpoint answers `503`. Free games (e.g. 730, Counter-Strike 2) fail that check.
 
 ## CORS
 
@@ -169,6 +211,7 @@ JOIN users u ON u.email = 'test1@example.com'
 JOIN games g ON g.slug = 'sudoku'
 WHERE d.n NOT BETWEEN 10 AND 12;"
 ```
+
 
 With today's submitted score, that's 73 rows: `limit=30` pages of 30, 30, and 13.
 
@@ -204,26 +247,19 @@ Expected: `key` is `scores_user_id_game_id_puzzle_date_key`, `type` is `ref` the
 
 ## Leaderboard test data
 
-500 players (`lbbulk1@example.com` … `lbbulk500@example.com`, no usable password) with a random
-score in every game for each of the last 60 days; days 46–60 use formula version 2, so they must
-not appear on any board (about 150,000 rows):
+`loadscores` (see Shell helpers) fills every game's boards with fake players: by default 500
+players (`lbbulk1@example.com` … `lbbulk500@example.com`, no usable password) with a random score in
+every game for today and the 59 days before it, about 150,000 rows. The oldest quarter of the days
+(days 45–59 ago by default) uses formula version 2, so those scores must not appear on any board.
 
 ```sh
-dbq "SET SESSION cte_max_recursion_depth = 10000;
-INSERT INTO users (email, password_hash, display_name, discriminator, updated_at)
-WITH RECURSIVE n (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 500)
-SELECT CONCAT('lbbulk', i, '@example.com'), 'not-a-real-hash', CONCAT('Bulk', i), 1000 + i, UTC_TIMESTAMP(3) FROM n;
-INSERT INTO scores (user_id, game_id, puzzle_date, score, formula_version, created_at)
-WITH RECURSIVE d (k) AS (SELECT 1 UNION ALL SELECT k + 1 FROM d WHERE k < 60)
-SELECT u.id, g.id, UTC_DATE() - INTERVAL d.k DAY, FLOOR(RAND() * 5000), IF(d.k > 45, 2, 1),
-       UTC_TIMESTAMP(3) - INTERVAL d.k DAY + INTERVAL FLOOR(RAND() * 80000) SECOND
-FROM users u CROSS JOIN games g CROSS JOIN d WHERE u.email LIKE 'lbbulk%@example.com';
-ANALYZE TABLE scores;"
+loadscores            # 500 players, 60 days
+loadscores 50 10      # smaller: 50 players, 10 days (2,500 rows)
 ```
 
-Then, for example, `board sudoku daily "puzzleDate=$(date -u -v-3d +%F)&limit=5"` (macOS `date`)
-and `board sudoku all-time 'limit=5&offset=5'`. Remove them with
-`dbq "DELETE FROM users WHERE email LIKE 'lbbulk%@example.com'"` (their scores cascade).
+Running it again replaces the earlier fake players. Then, for example,
+`board sudoku daily "puzzleDate=$(date -u +%F)&limit=5"` and `board sudoku all-time 'limit=5&offset=5'`.
+`unloadscores` removes them (their scores cascade); other accounts' scores are untouched.
 
 The plans (`EXPLAIN ANALYZE` runs the query and reports actual times):
 

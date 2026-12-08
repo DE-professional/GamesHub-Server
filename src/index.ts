@@ -42,5 +42,13 @@ app.listen(config.PORT,(err)=>{
     console.log(`Listening on http://localhost:${config.PORT}`);
     console.log(`Email transport: ${config.EMAIL_TRANSPORT}`);
     console.log(`CORS: ${describeCors()}`);
-    console.log(`Price Is Nice puzzles: ${config.STEAM_API_KEY ? "enabled" : "disabled (STEAM_API_KEY not set)"}`);
+    console.log(`Price Is Nice puzzles: ${describePriceIsNice()}`);
 });
+
+function describePriceIsNice(): string {
+    const fixed = config.PRICE_IS_NICE_FIXED_APP_IDS;
+    const random = config.STEAM_API_KEY ? "enabled" : "disabled (STEAM_API_KEY not set)";
+    if (fixed.length === 0) return random;
+    return `fixed Steam apps ${fixed.join(", ")} for the first ${fixed.length} round(s) (PRICE_IS_NICE_FIXED_APP_IDS)` +
+        (fixed.length < 3 ? `; random rounds ${random}` : "");
+}

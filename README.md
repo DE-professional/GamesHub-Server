@@ -328,7 +328,7 @@ Response `200`:
 ### `GET /games/:slug/puzzle`
 
 Returns the day's puzzle for a game whose puzzle the server picks. Today that is only
-`price-is-nice`: every player gets the same Steam game for a date. No login needed (guests play
+`price-is-nice`: every player gets the same three Steam games for a date, in the same order. No login needed (guests play
 too).
 
 Query parameter, required:
@@ -340,20 +340,28 @@ Response `200`:
 
 ```json
 {
-  "puzzle": {
-    "puzzleDate": "2026-11-17",
-    "steamAppId": 620,
-    "name": "Portal 2",
-    "shortDescription": "The \"Perpetual Testing Initiative\" has been expanded...",
-    "price": { "cents": 999, "formatted": "$9.99" },
-    "screenshots": ["https://shared.akamai.steamstatic.com/.../ss_....1920x1080.jpg?t=..."]
-  }
+  "puzzles": [
+    {
+      "puzzleDate": "2026-12-08",
+      "steamAppId": 620,
+      "name": "Portal 2",
+      "shortDescription": "The \"Perpetual Testing Initiative\" has been expanded...",
+      "price": { "cents": 999, "formatted": "$9.99" },
+      "screenshots": ["https://shared.akamai.steamstatic.com/.../ss_....1920x1080.jpg?t=..."]
+    },
+    { "...": "game 2, same shape" },
+    { "...": "game 3, same shape" }
+  ],
+  "puzzle": { "...": "the same object as puzzles[0]" }
 }
 ```
 
-- The game is picked the first time a date is requested, then stored: later requests, and every
-  other player, get the same game. The first request of a day can take several seconds (the server
-  asks Steam); the server picks the next day's game in the background to avoid that.
+- `puzzles` holds exactly three different games, in play order.
+- `puzzle` is `puzzles[0]`, kept for older builds that play one game a day. New clients should
+  read `puzzles`.
+- The games are picked the first time a date is requested, then stored: later requests, and every
+  other player, get the same games. The first request of a day can take several seconds (the server
+  asks Steam); the server picks the next day's games in the background to avoid that.
 - `price` is the US price when the game was picked, including any discount at that moment.
 - `screenshots` are on Steam's CDN, which allows cross-origin requests, so a WebGL build can load
   them directly. At least one, at most 12.

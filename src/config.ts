@@ -32,6 +32,15 @@ const envSchema = z.object({
         (value) => (value === "" ? undefined : value),
         z.string().regex(/^[A-Za-z0-9]{16,64}$/).optional(),
     ),
+    // Demos: comma-separated Steam app ids (e.g. "620,730,570") used for Price Is Nice's rounds in
+    // order instead of random games: the first id is round 0, and so on. Rounds without an id are
+    // random (and need STEAM_API_KEY). Only rounds not yet stored are affected. Empty: all random.
+    PRICE_IS_NICE_FIXED_APP_IDS: z
+        .string()
+        .default("")
+        .transform((value) => value.split(",").map((id) => id.trim()).filter((id) => id !== ""))
+        .pipe(z.array(z.string().regex(/^[1-9][0-9]{0,8}$/, "each app id must be a positive integer").transform(Number)).max(3))
+        .refine((ids) => new Set(ids).size === ids.length, { message: "app ids must be different" }),
     // Web pages allowed to call the API from a browser (the WebGL build): comma-separated exact
     // origins. Empty (the default) sends no CORS headers; the Unity Editor doesn't need any.
     CORS_ORIGINS: z

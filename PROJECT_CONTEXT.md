@@ -27,7 +27,7 @@ for development and testing (setup in README.md) but don't add backend features.
 - `README.md` (repo): setup, day-to-day commands, troubleshooting, and the **API reference**
   (every endpoint's request, response, and error codes). Update it whenever an endpoint changes.
 - `DEV_COMMANDS.md` (repo): shell helpers (`dbq`, `dbsh`, `reg`, `signin`, `loginas`, `me`,
-  `signout`, `submit`, `myscores`, `puzzle`, `tokhash`), date commands, an example session,
+  `signout`, `submit`, `myscores`, `board`, `puzzle`, `loadscores`, `unloadscores`, `tokhash`), date commands, an example session,
   Price Is Nice puzzle commands, score-history test data, database and Prisma commands. Verification procedures below use these helpers.
 - `CLIENT_TODO.md` (Unity repo): client-side requirements that come from backend decisions and
   that the server can't enforce (UTC puzzle dates, win score ≥ 1, one attempt per day, ...).
@@ -93,8 +93,11 @@ src/
                        readPlayerEntry, row validation and the entry response builder
   puzzles/
     routes.ts          GET /games/:slug/puzzle (only price-is-nice is served)
-    price-is-nice.ts   getPriceIsNicePuzzle (find, or pick + store once per date), prefetch, response
-                       builder, selection rules (NSFW, USD price, screenshots)
+    price-is-nice.ts   getPriceIsNicePuzzles (find, or pick + store the missing rounds once per
+                       date), prefetch, response builder, selection rules (NSFW, USD price,
+                       screenshots), fixed demo app ids
+    drawable.ts        nameIsDrawable / descriptionIsDrawable: scripts the client's fonts can draw
+                       (decision 63); unit-tested in drawable.test.ts
     steam.ts           Steam client: fetchAppIds (GetAppList, paged), fetchAppDetails (appdetails,
                        cc=us), zod-validated, retries; SteamUnavailableError
   generated/prisma/    generated Prisma client (gitignored; run `npx prisma generate`)
@@ -107,7 +110,8 @@ src/
 README.md, DEV_COMMANDS.md, docs/price-is-nice-puzzle.md
 ```
 
-npm scripts: `dev` (tsx watch src/index.ts), `typecheck` (tsc --noEmit), `db:seed` (prisma db seed).
+npm scripts: `dev` (tsx watch src/index.ts), `typecheck` (tsc --noEmit), `db:seed` (prisma db seed),
+`test` (`tsx --test "src/**/*.test.ts"`, Node's built-in test runner).
 
 tsconfig: `module`/`moduleResolution` are `NodeNext` (deliberately not Prisma's suggested `bundler`:
 NodeNext makes tsc enforce Node's real ESM rules, so code that type-checks also runs under Node
@@ -152,6 +156,10 @@ After pulling: `npm install`, `npx prisma migrate dev`, `npx prisma generate`, `
     fetch Steam's app list for Price Is Nice; never sent to clients. Optional so teammates can run
     the server without a Steam key: when unset, the puzzle endpoint answers `503 puzzle_unavailable`.
     The server logs at startup whether Price Is Nice puzzles are enabled.
+  - `PRICE_IS_NICE_FIXED_APP_IDS`: comma-separated, up to 3 distinct positive ints, default empty.
+    For demos: round N of each newly picked date uses the Nth id instead of a random game (NSFW
+    filter skipped; price/screenshot/name rules still apply). Rounds without an id are random; with
+    three ids no key is needed. Stored rounds keep their game.
   - `CORS_ORIGINS`: comma-separated, default empty; each entry must equal its own `new URL(x).origin`
     (no path, trailing slash or uppercase) and be `https`, or `http` on a local host.
   - `CORS_ALLOW_LOCALHOST`: `z.stringbool()`, default false. `refine`: only with a local database,
@@ -175,7 +183,7 @@ and accent-insensitive.
 `current_formula_version` Int UNSIGNED default 1 (added November 24, 2026, migration
 `add_leaderboards`; decision 53). One row per kind of minigame. Slugs are permanent and are what
 Unity uses. Seeded games: `minesweeper`, `blackjack`, `price-is-nice`, `runner`, `sudoku`, all at
-formula version 1. The seed is the source of truth for names and versions (its `update` overwrites them).
+formula version 1 except `price-is-nice` at 2 (three games a day, December 8, 2026; decision 62). The seed is the source of truth for names and versions (its `update` overwrites them).
 Virtual relation field `scores Score[]`.
 
 **User** (`users`):
@@ -265,13 +273,15 @@ as equal. Shared code in `src/auth/token.ts`; each token type only supplies its 
   can serve the key. `prisma migrate diff` reports no drift.
 
 **PriceIsNicePuzzle** (`price_is_nice_puzzles`), added November 17, 2026
-(migration `add_price_is_nice_puzzles`):
+(migration `add_price_is_nice_puzzles`); `round` added December 8, 2026 (migration
+`price_is_nice_three_rounds`, decision 62):
 
 | Column | Type | Notes |
 |---|---|---|
 | `id` | Int PK autoincrement | never exposed |
-| `puzzle_date` | Date, unique | `price_is_nice_puzzles_puzzle_date_key` |
-| `steam_app_id` | Int UNSIGNED | |
+| `puzzle_date` | Date | unique with `round` (`price_is_nice_puzzles_puzzle_date_round_key`) |
+| `round` | TinyInt UNSIGNED | 0–2, play order; rows from before December 8, 2026 became 0 |
+| `steam_app_id` | Int UNSIGNED | unique with `puzzle_date` (`price_is_nice_puzzles_puzzle_date_steam_app_id_key`) |
 | `name` | VarChar(255) | trimmed; games with longer names are skipped when picking |
 | `short_description` | Text | HTML entities decoded |
 | `price_cents` | Int UNSIGNED | US price at pick time, after any discount; > 0 |
@@ -279,7 +289,8 @@ as equal. Shared code in `src/auth/token.ts`; each token type only supplies its 
 | `screenshots` | Json | array of 1–12 https URLs on Steam's CDN |
 | `created_at` | DateTime(3) | when the game was picked |
 
-- One row per date, written once and never edited (decision 40). No game FK: only Price Is Nice
+- Three rows per date (one per round), written once and never edited (decision 40). The old
+  unique index on `puzzle_date` alone was dropped after the new ones were created. No game FK: only Price Is Nice
   has server-picked puzzles; a second such game would get its own table or a `game_id` column.
 
 ## API so far
@@ -669,6 +680,38 @@ Full request/response/error reference for clients: README.md. Implementation not
     (values are far below 2^53); an unexpected shape is a logged 500. Re-check after a Prisma upgrade.
 61. **`Cache-Control: no-store`:** boards change with every submission, and `me` is per-player.
 
+### Price Is Nice: three games a day, decided and built December 8, 2026
+
+62. **Three games per day, shared guesses.** The Unity client now plays three Steam games in a row
+    with three wrong guesses shared across them, and keeps partial credit for games solved. The
+    server stores one row per round (`round` 0–2; unique on (`puzzle_date`, `round`) and on
+    (`puzzle_date`, `steam_app_id`), so a day never repeats a game) and answers with `puzzles`, the
+    three games in play order.
+    - **`puzzle` kept** (= `puzzles[0]`) so builds released before this keep working with one game.
+      Remove it once those builds are gone.
+    - **Only missing rounds are picked.** The migration made existing rows round 0, so a date that
+      was already played keeps its game as game 1.
+    - **Picking:** up to 60 candidates per game needed, 4 `appdetails` requests at a time. All or
+      nothing per request: a partial day is never served (`503`), but the games found are stored
+      so the next attempt only needs the rest. The missing rounds are inserted in one transaction;
+      on P2002 the date is re-read and only what's still missing is picked (at most 3 attempts).
+    - **Formula version 2** on the client (`5000 × solved/3 × (1 + guessesLeft/3) × 90/(90 + s)`,
+      still at most 10,000); `price-is-nice` is seeded at `current_formula_version` 2, so the
+      boards show only version-2 scores. Submission needed no change.
+    - **Demo app ids:** `PRICE_IS_NICE_FIXED_APP_IDS` (up to three) fixes rounds in order.
+    - **Release order:** the server goes first; the new client can't load a day from a server that
+      sends only `puzzle`. Re-run the seed when the new client ships, not before, or version-1
+      scores from the old client stop showing on the boards in the meantime.
+
+63. **Skip games the client can't draw** (December 8, 2026). The client has no CJK or other
+    non-Latin/Greek/Cyrillic fonts (5–10 MB per language in the WebGL download, decided against), so
+    the server filters instead (`src/puzzles/drawable.ts`): a name must have only Latin, Greek or
+    Cyrillic letters, no fullwidth/halfwidth forms and no color emoji; a short description needs at
+    least 95% of its letters in those scripts. Color emoji means `\p{Emoji_Presentation}` or U+FE0F,
+    not `\p{Extended_Pictographic}` (that matches ★ ♥ ✓ ™, which the fonts draw). Applies to new
+    picks, fixed demo games included; stored rows are kept. Rejects ~5% of otherwise-valid
+    candidates. Unit tests: `npm test` (`node:test` via tsx, `src/**/*.test.ts`).
+
 ### Unique violations (P2002) with the MariaDB adapter (measured on 7.10.1)
 
 - Unique violations are `PrismaClientKnownRequestError` with code `P2002`; `meta.target` is absent.
@@ -676,7 +719,7 @@ Full request/response/error reference for clients: README.md. Implementation not
   `uniqueViolationIndex` (`src/errors.ts`; returns the name, `"unrecognized"` for an unknown P2002
   shape, or `undefined` for other errors). Known names: `users_email_key`,
   `users_display_name_discriminator_key`, `scores_user_id_game_id_puzzle_date_key`,
-  `price_is_nice_puzzles_puzzle_date_key`.
+  `price_is_nice_puzzles_puzzle_date_round_key`, `price_is_nice_puzzles_puzzle_date_steam_app_id_key`.
 - `meta.driverAdapterError.cause.originalMessage` is MySQL's text and **contains the duplicate value**,
   e.g. the email address. Never log these errors raw.
 - The shape is adapter-specific and undocumented; re-run the registration and score tests after any
@@ -822,7 +865,7 @@ Clean up with the `@example.com` delete afterwards.
     → `puzzle_date_in_future`; `limit` 0, 101, repeated → `invalid_limit`; `offset` -1, `1e3`, 1000001
     → `invalid_offset`; `Bearer abc` → 401 `invalid_token`; `Bad_Slug` → `invalid_slug`; `nope` → 404;
     a game with no scores → `200` with `[]`, `null`, `null`. `Cache-Control: no-store`.
-  - Query plans with the bulk data in DEV_COMMANDS.md (Leaderboard test data): decision 59.
+  - Query plans with the bulk data from `loadscores` (DEV_COMMANDS.md, Leaderboard test data): decision 59.
 - **CORS** (verified November 17, 2026, on a second instance with `CORS_ORIGINS` of two https
   origins and `CORS_ALLOW_LOCALHOST=true`): preflight from an allowed origin → 204 with
   Allow-Origin/-Methods/-Headers/Max-Age; from another origin → 204 with only `Vary: Origin` and one

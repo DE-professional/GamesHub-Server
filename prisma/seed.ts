@@ -5,7 +5,7 @@ import {prisma} from "../src/db.js";
 const games = [
     { slug: "minesweeper", name: "Minesweeper", currentFormulaVersion: 1 },
     { slug: "blackjack", name: "Blackjack", currentFormulaVersion: 1 },
-    { slug: "price-is-nice", name: "Price Is Nice", currentFormulaVersion: 1 },
+    { slug: "price-is-nice", name: "Price Is Nice", currentFormulaVersion: 2 }, // 2: three games a day (Dec 8, 2026)
     { slug: "runner", name: "Runner", currentFormulaVersion: 1 },
     { slug: "sudoku", name: "Sudoku", currentFormulaVersion: 1 },
 ];

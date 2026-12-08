@@ -74,11 +74,14 @@ model Score{
   @@index([gameId, formulaVersion, puzzleDate, score(sort: Desc), createdAt])
   @@map("scores")
 }
-// The Price Is Nice game for each puzzle date, picked by the server from Steam the first time
-// the date is requested and then served unchanged, so every player gets the same game.
+// The Price Is Nice games for each puzzle date: three per date, played in `round` order (0 first).
+// Picked by the server from Steam the first time the date is requested and then served unchanged,
+// so every player gets the same games. Rows are written once and never changed.
 model PriceIsNicePuzzle {
   id               Int      @id @default(autoincrement())
-  puzzleDate       DateTime @unique @map("puzzle_date") @db.Date
+  puzzleDate       DateTime @map("puzzle_date") @db.Date
+  // Position in the day, 0–2. Dates picked before three games a day have only round 0.
+  round            Int      @db.UnsignedTinyInt
   steamAppId       Int      @map("steam_app_id") @db.UnsignedInt
   name             String   @db.VarChar(255)
   shortDescription String   @map("short_description") @db.Text
@@ -88,5 +91,8 @@ model PriceIsNicePuzzle {
   screenshots      Json
   createdAt        DateTime @default(now()) @map("created_at") @db.DateTime(3)
 
+  @@unique([puzzleDate, round])
+  // A date never repeats a game.
+  @@unique([puzzleDate, steamAppId])
   @@map("price_is_nice_puzzles")
 }

@@ -2,6 +2,12 @@
 
 Nov 17, 2026 · Status: built and verified against a local server (branch `price-is-nice-puzzles`)
 
+**Update, Dec 8, 2026: three games a day.** A day is now three games played in a row, with three
+wrong guesses shared across them (client formula version 2). The server stores three rows per date
+(`round` 0–2) and serves them as a `puzzles` array; `puzzle` (= `puzzles[0]`) is kept for builds
+that read only one game. Decision 62 in `PROJECT_CONTEXT.md`. The sections below describe the
+current design.
+
 Decisions 35–43 in `PROJECT_CONTEXT.md` record the reasoning in brief. This document is the full
 design, for whoever changes it next.
 
@@ -28,7 +34,8 @@ Steam's app list, calling Steam's APIs directly. That had four problems:
 
 ## Design
 
-The server picks the day's game **once**, stores it, and serves the stored pick to everyone.
+The server picks the day's three games **once**, stores them, and serves the stored picks to
+everyone, in the same order.
 
 ```text
 Unity main menu ──GET /games/price-is-nice/puzzle?puzzleDate=D──▶ GamesHub server
@@ -44,12 +51,14 @@ Unity ──screenshot URLs──▶ Steam CDN (CORS allowed)
 
 ### Storage
 
-Table `price_is_nice_puzzles`, one row per puzzle date, written once and never changed:
+Table `price_is_nice_puzzles`, three rows per puzzle date (one per round), written once and never
+changed:
 
 | Column | Type | Notes |
 |---|---|---|
-| `puzzle_date` | DATE, unique | the UTC puzzle date |
-| `steam_app_id` | INT UNSIGNED | |
+| `puzzle_date` | DATE | the UTC puzzle date |
+| `round` | TINYINT UNSIGNED | 0–2, the play order; unique with `puzzle_date` |
+| `steam_app_id` | INT UNSIGNED | unique with `puzzle_date`: a day never repeats a game |
 | `name` | VARCHAR(255) | trimmed |
 | `short_description` | TEXT | HTML entities decoded |
 | `price_cents` | INT UNSIGNED | US price when picked, after any discount; > 0 |
@@ -57,15 +66,22 @@ Table `price_is_nice_puzzles`, one row per puzzle date, written once and never c
 | `screenshots` | JSON | 1–12 https URLs on Steam's CDN |
 | `created_at` | DATETIME(3) | when it was picked |
 
+Unique indexes: `price_is_nice_puzzles_puzzle_date_round_key` (`puzzle_date`, `round`) and
+`price_is_nice_puzzles_puzzle_date_steam_app_id_key` (`puzzle_date`, `steam_app_id`). The
+migration `price_is_nice_three_rounds` (Dec 8, 2026) made every existing row `round = 0`; a date
+with fewer than three rows gets only its missing rounds picked, so a day that was already played
+keeps its game as game 1.
+
 Because the pick is stored, it no longer needs to be reproducible: the server uses
 `crypto.randomInt`, with no seed.
 
 ### When the game is picked
 
-- **On first request.** The first request for a date with no row triggers the pick. Concurrent
-  requests in the same process share one in-flight pick per date. Across processes, the unique index
-  decides: insert first, and on a unique violation (P2002 on
-  `price_is_nice_puzzles_puzzle_date_key`) read and serve the row that won.
+- **On first request.** The first request for a date without all three rounds triggers the pick of
+  the missing rounds. Concurrent requests in the same process share one in-flight pick per date.
+  Across processes, the unique indexes decide: the picked rounds are inserted in one transaction,
+  and on a unique violation (P2002 on either index above) the server re-reads the date and picks
+  only what is still missing (at most 3 attempts).
 - **Look-ahead.** Serving *today's* puzzle starts *tomorrow's* pick in the background (once per
   date per process), so the first player after midnight UTC doesn't wait for Steam.
 - **Rejected alternative:** a scheduled job at midnight UTC. It needs a scheduler in production, and
@@ -78,7 +94,9 @@ Timings measured locally:
 
 ### Selection rules
 
-Up to 60 random candidates from the app list, keeping the first that passes all of these:
+Each missing round gets a different game: candidates already stored for the date, or picked in
+the same run, are skipped. Up to 60 random candidates per game needed (180 for a fresh date), 4
+`appdetails` requests at a time, keeping those that pass all of these:
 
 - **Listing exists:** `appdetails` returns `success: true` with readable data.
 - **Not NSFW:**
@@ -91,6 +109,27 @@ Up to 60 random candidates from the app list, keeping the first that passes all 
   `price_overview` and are skipped.
 - **Has screenshots:** at least one (the player guesses from them). Up to 12 are stored.
 - **Name length:** non-empty, at most 255 characters.
+- **Drawable by the client** (added Dec 8, 2026; `src/puzzles/drawable.ts`). The Unity client's
+  fonts (Rubik, Noto Sans, Noto Sans Symbols) draw Latin (including Vietnamese and extended Latin),
+  Greek, Cyrillic and common symbols; anything else shows as boxes. Checked on the trimmed,
+  entity-decoded strings that get stored:
+  - **Name:** every letter (`\p{L}`) is Latin, Greek or Cyrillic; no fullwidth/halfwidth forms
+    (U+FF00–FFEF); no color emoji (`\p{Emoji_Presentation}`, or any character followed by U+FE0F).
+    Digits, punctuation and symbols such as ★ ♥ ① → ✓ ™ are fine.
+  - **Short description:** at least 95% of its letters are Latin, Greek or Cyrillic (letters only;
+    an empty description passes), so an English description may quote a few foreign words.
+  - Emoji are not detected with `\p{Extended_Pictographic}`: it also matches ★ ♥ ✓ ™, which render
+    as text by default and which the fonts cover.
+  - Applies to fixed demo games too. Stored rows are not re-checked.
+  - Measured on 120 random candidates: 64 passed the other rules, 3 of those (~5%) failed this one
+    (two Japanese names, one mostly non-Latin description). A fresh three-game pick still took ~10 s.
+
+**Fixed games for demos:** `PRICE_IS_NICE_FIXED_APP_IDS` takes up to three comma-separated app ids
+(e.g. `620,400,1145360`). Round N of every newly picked date uses the Nth id instead of a random
+game, unless the date already has that game in another round; rounds without an id are random. With
+three ids no app list is fetched and no `STEAM_API_KEY` is needed. The NSFW filter is skipped for
+fixed games (someone chose them on purpose), but the price, screenshot and name rules still apply;
+if they fail, the endpoint answers `503`. Rounds already stored keep their game.
 
 Two changes from the Unity version:
 - Descriptor 4 was missing.
@@ -116,7 +155,9 @@ Two changes from the Unity version:
 - **Missing key:** if `STEAM_API_KEY` is unset or empty, the server still starts, logs
   `Price Is Nice puzzles: disabled`, and the endpoint answers `503 puzzle_unavailable` for dates
   with no row. It's optional so teammates can run the server without a Steam key.
-- **Failed pick:** if Steam is unreachable or no candidate passes, the endpoint answers `503`.
+- **All or nothing:** a partial day is never served. If fewer games than needed are found, the
+  ones found are stored (the next attempt only needs the rest) and the endpoint answers `503`.
+- **Failed pick:** if Steam is unreachable or not enough candidates pass, the endpoint answers `503`.
   The failure is logged once, not per request. For the next 60 s, that date answers `503` at once
   instead of asking Steam again.
 - **Answer never changes:** the price is never refreshed after the pick, so it can't change during
@@ -128,16 +169,26 @@ Two changes from the Unity version:
 
 ```json
 {
-  "puzzle": {
-    "puzzleDate": "2026-11-17",
-    "steamAppId": 620,
-    "name": "Portal 2",
-    "shortDescription": "The \"Perpetual Testing Initiative\" has been expanded...",
-    "price": { "cents": 999, "formatted": "$9.99" },
-    "screenshots": ["https://shared.akamai.steamstatic.com/.../ss_....1920x1080.jpg?t=..."]
-  }
+  "puzzles": [
+    {
+      "puzzleDate": "2026-12-08",
+      "steamAppId": 620,
+      "name": "Portal 2",
+      "shortDescription": "The \"Perpetual Testing Initiative\" has been expanded...",
+      "price": { "cents": 999, "formatted": "$9.99" },
+      "screenshots": ["https://shared.akamai.steamstatic.com/.../ss_....1920x1080.jpg?t=..."]
+    },
+    { "...": "game 2, same shape" },
+    { "...": "game 3, same shape" }
+  ],
+  "puzzle": { "...": "the same object as puzzles[0]" }
 }
 ```
+
+- **`puzzles`:** exactly three games, in play order (`round` 0, 1, 2). Always the same three, in the
+  same order, for a date.
+- **`puzzle`:** equal to `puzzles[0]`, for builds released before three games a day (they read only
+  `puzzle` and play one game). Remove it once those builds are gone.
 
 The checks run in this order; the first one that fails decides the response:
 
@@ -208,6 +259,30 @@ Run against a local server with the `puzzle` helper from `DEV_COMMANDS.md`:
 - **Missing key:** a second instance with an empty `STEAM_API_KEY` logged "disabled" at startup and
   answered `503 puzzle_unavailable`.
 - **Not exercised yet:** Steam being unreachable, and the 60 s cooldown.
+
+## Verification: three games a day (December 8, 2026)
+
+Against a local server (port 3901) with a real Steam key:
+
+- **Existing single-game date:** today had only a round-0 row (Portal 2, from the migration). The
+  first request → `200` with Portal 2 as `puzzles[0]` and two new games; three rows stored, rounds
+  0–2. `puzzle` equal to `puzzles[0]`.
+- **Repeats** → the same three, in the same order, in ~5–10 ms, with `Cache-Control` and `Vary: Origin`.
+- **Look-ahead:** tomorrow's missing rounds were stored within seconds.
+- **Fresh date after a server restart** (app list download included): 12.2 s, 7.3 s and 11.8 s in
+  three runs; 3 distinct games each time.
+- **Concurrency:** after deleting today's rows, five simultaneous requests all returned the same three
+  games (~9.7 s each); exactly three rows stored.
+- **Errors unchanged:** missing, invalid and repeated `puzzleDate` → `400 invalid_puzzle_date`;
+  tomorrow → `400 puzzle_date_closed`; `sudoku` → `404 puzzle_not_served`; empty `STEAM_API_KEY` on
+  a date with no rows → `503 puzzle_unavailable`.
+- **Fixed games:** `PRICE_IS_NICE_FIXED_APP_IDS=620,400,1145360` with no key → Portal 2, Portal,
+  Hades in that order, in 0.6 s. A repeated id is refused at startup.
+- **Scores:** a `formulaVersion: 2` Price Is Nice score → `201`, and ranks on the daily board, which
+  now reports `formulaVersion: 2`.
+- **Timing risk:** a fresh pick right after a server restart is close to the client's 15 s timeout.
+  The pick keeps running if the client gives up, so the client's retry (3 s later) normally gets the
+  stored games. Later fresh picks (app list cached) don't download the list.
 
 ## Open items
 
